@@ -46,6 +46,12 @@ struct Config {
     /// Пружина считает по фактическому шагу времени, поэтому недобор частоты
     /// искажает не траекторию, а только плотность точек на ней.
     var controlHz: Double = 120
+    /// Темп контура в покое, Гц. `controlHz` нужен только на время хода, а
+    /// всё остальное время контур ждёт смены контента или руки на клавишах.
+    /// Клавиши, жест и смена стола будят его сразу, так что от этого темпа
+    /// зависит лишь, как быстро замечается правка мимо клавиш (Control Center,
+    /// `toggle` из командной строки) и как быстро трогается ход.
+    var idleHz: Double = 4
     /// Частота съёма кадра, Гц. Кадр дешевле записи яркости, но composition не бесплатен.
     var captureHz: Double = 10
 
@@ -249,6 +255,7 @@ struct Config {
         func d(_ k: String, _ cur: Double) -> Double { (raw[k] as? NSNumber)?.doubleValue ?? cur }
         func i(_ k: String, _ cur: Int) -> Int { (raw[k] as? NSNumber)?.intValue ?? cur }
         c.controlHz       = d("controlHz", c.controlHz)
+        c.idleHz          = d("idleHz", c.idleHz)
         c.captureHz       = d("captureHz", c.captureHz)
         c.span            = d("span", c.span)
         c.darkPoint       = d("darkPoint", c.darkPoint)
@@ -1019,7 +1026,15 @@ let eventTrace = EventTraceFlag()
 final class TouchClock: @unchecked Sendable {
     private let lock = NSLock()
     private var last = Date.distantPast
-    func touch() { lock.lock(); last = Date(); lock.unlock() }
+    /// Отмечает касание. Возвращает, сколько секунд было тихо до него.
+    @discardableResult
+    func touch() -> TimeInterval {
+        lock.lock(); defer { lock.unlock() }
+        let now = Date()
+        let gap = now.timeIntervalSince(last)
+        last = now
+        return gap
+    }
     func secondsSince() -> TimeInterval {
         lock.lock(); defer { lock.unlock() }
         return Date().timeIntervalSince(last)
@@ -1033,12 +1048,74 @@ let gestureClock = TouchClock()
 /// способ убрать руки с яркости ДО того, как человек увидит борьбу.
 let keysClock = TouchClock()
 
+/// Будильник контура. В покое контур спит долго (`idleHz`), и всё, что
+/// требует реакции сразу, — клавиши яркости, начало жеста, смена стола —
+/// будит его, не дожидаясь такта. Опрос этих событий на частоте хода и был
+/// главной ценой демона: две синхронные IPC на такт, 120 тактов в секунду,
+/// круглые сутки.
+///
+/// Будит ровно одного спящего. `wake()` без спящего не теряется: следующий
+/// `sleep` вернётся сразу — событие могло прийти, пока контур работал.
+final class Waker: @unchecked Sendable {
+    private let lock = NSLock()
+    private var waiting: CheckedContinuation<Void, Never>?
+    private var generation: UInt64 = 0
+    private var pending = false
+
+    func wake() {
+        lock.lock()
+        if let c = waiting {
+            waiting = nil
+            lock.unlock()
+            c.resume()
+            return
+        }
+        pending = true
+        lock.unlock()
+    }
+
+    func sleep(_ seconds: Double) async {
+        await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
+            lock.lock()
+            if pending {
+                pending = false
+                lock.unlock()
+                c.resume()
+                return
+            }
+            generation &+= 1
+            let gen = generation
+            waiting = c
+            lock.unlock()
+            DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + max(0, seconds)) {
+                self.lock.lock()
+                // Разбудили раньше — этот таймер уже чужой.
+                guard gen == self.generation, let c = self.waiting else { self.lock.unlock(); return }
+                self.waiting = nil
+                self.lock.unlock()
+                c.resume()
+            }
+        }
+    }
+}
+
+let panelWaker = Waker()
+let externalsWaker = Waker()
+func wakeLoops() {
+    panelWaker.wake()
+    externalsWaker.wake()
+}
+
 private let gestureTapCallback: CGEventTapCallBack = { _, type, event, _ in
     if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
         gestureTapDisabled.set(true)
+        wakeLoops()
         return Unmanaged.passUnretained(event)
     }
-    gestureClock.touch()
+    // Будим только на начале жеста: дальше контур сам знает, когда заглушка
+    // истекает, а будить его на каждом событии прокрутки — те же 100 тактов
+    // в секунду, от которых уходили.
+    if gestureClock.touch() > 0.1 { wakeLoops() }
     return Unmanaged.passUnretained(event)
 }
 
@@ -1103,6 +1180,7 @@ private let brightnessTapCallback: CGEventTapCallBack = { _, type, event, _ in
     // Само по себе это не ошибка — надо просто включить его заново.
     if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
         tapState.markDisabled()
+        wakeLoops()
         return nil
     }
     if eventTrace.enabled, type.rawValue != 14 {
@@ -1118,6 +1196,9 @@ private let brightnessTapCallback: CGEventTapCallBack = { _, type, event, _ in
     guard keyCode == nxKeyBrightnessUp || keyCode == nxKeyBrightnessDown else {
         return Unmanaged.passUnretained(event)
     }
+    // Будим на выходе, когда часы, аккорд и маршрут уже отмечены: разбуженный
+    // раньше контур увидел бы прежнее состояние и снова уснул.
+    defer { wakeLoops() }
     let isUp = keyCode == nxKeyBrightnessUp
     let keyDown = ((ns.data1 & 0x0000_FF00) >> 8) == 0x0A
 
@@ -1988,6 +2069,9 @@ final class ExternalController {
 
     private func say(_ s: String) { log("[\(port.name)] \(s)") }
 
+    /// Нужен частый темп: яркость едет или идёт серия клавиш.
+    var busy: Bool { model.busy }
+
     func start() {
         // Что стоит на мониторе, мы не знаем: его могли крутить кнопками или
         // другой программой. Приводим к тому, что считаем стоящим, — иначе
@@ -2105,16 +2189,35 @@ func runExternals(_ config: Config, keyTap: BrightnessKeyTap) async {
     var spaceUntil = Date.distantPast
     let gameMode = GameModeWatch()
     var paused = false
-    var tick = 0
     let dt = 1.0 / 60
+    let idlePeriod = 1.0 / max(0.5, min(config.idleHz, 60))
     var lastTick = Date()
+    var lastTapCheck = Date.distantPast
+    var lastPauseCheck = Date.distantPast
 
     while true {
-        try? await Task.sleep(nanoseconds: UInt64(dt * 1_000_000_000))
+        // Частый темп — только пока какой-то монитор едет или на клавишах. Без
+        // мониторов и в покое — `idleHz`; клавиши, начало жеста и смена стола
+        // будят раньше, конец заглушки жеста — к своему сроку.
+        let busy = controllers.values.contains { $0.busy }
+            || keysClock.secondsSince() < config.keySettle || chordState.anyHeld
+        if busy {
+            try? await Task.sleep(nanoseconds: UInt64(dt * 1_000_000_000))
+        } else {
+            var nap = idlePeriod
+            let sinceGesture = gestureClock.secondsSince()
+            if config.gestureSettle > 0, sinceGesture < config.gestureSettle {
+                nap = min(nap, config.gestureSettle - sinceGesture)
+            }
+            if spaceUntil > Date() { nap = min(nap, spaceUntil.timeIntervalSinceNow) }
+            nap = max(nap, 0)
+            await externalsWaker.sleep(max(dt, nap))
+        }
         let now = Date()
-        let realDt = min(max(now.timeIntervalSince(lastTick), dt * 0.25), 0.1)
+        // Шаг для сглаживания светлоты — честный, с потолком в секунду; шаг
+        // пружины модель ограничивает сама.
+        let realDt = min(max(now.timeIntervalSince(lastTick), dt * 0.25), 1.0)
         lastTick = now
-        tick &+= 1
 
         // Подключение и отключение мониторов. Опрос, а не колбэк
         // реконфигурации: раз в 3с хватает с запасом, а колбэк приходит
@@ -2167,11 +2270,15 @@ func runExternals(_ config: Config, keyTap: BrightnessKeyTap) async {
             externalRoute.setDisplays(Set(controllers.keys))
         }
         guard !controllers.isEmpty else { continue }
-        if tick % 60 == 0 { keyTap.ensureRunning() }
+        if now.timeIntervalSince(lastTapCheck) >= 1 {
+            lastTapCheck = now
+            keyTap.ensureRunning()
+        }
 
         // ── Когда не вести ───────────────────────────────────────────────────
         let enabled = EnableChannel.read() ?? liveState.snapshot()?.enabled ?? true
-        if tick % 30 == 0 {
+        if now.timeIntervalSince(lastPauseCheck) >= 0.5 {
+            lastPauseCheck = now
             var reason = ""
             if config.pauseOnGameMode && gameMode.active {
                 reason = "Game Mode"
@@ -2347,6 +2454,7 @@ func runDaemon(dryRun: Bool, singleShot: Bool) async {
     termSource.resume()
 
     let dtControl = 1.0 / max(1, config.controlHz)
+    let idlePeriod = 1.0 / max(0.5, min(config.idleHz, config.controlHz))
     // Потолок на шаг времени. После долгой паузы (спящий экран, перегруженная
     // система) честный dt дал бы один гигантский шаг — это выглядело бы скачком.
     // Лучше доехать за пару тактов.
@@ -2401,6 +2509,12 @@ func runDaemon(dryRun: Bool, singleShot: Bool) async {
     var desiredBoost = 1.0
     var preBoostBrightness = initialBrightness
     var boostTick = 0
+    // Периодические проверки — по времени, а не по счётчику тактов: такт в
+    // покое в 30 раз длиннее, и «раз в 15 тактов» стало бы раз в 4 секунды.
+    var lastTapCheck = Date.distantPast
+    var lastGestureTapCheck = Date.distantPast
+    var lastGammaCheck = Date.distantPast
+    var lastPauseCheck = Date.distantPast
     let gestureTap = GestureTap()
     if config.gestureSettle > 0 {
         gestureTap.ensureRunning()
@@ -2413,6 +2527,11 @@ func runDaemon(dryRun: Bool, singleShot: Bool) async {
     }
     var lastSpace = spaceWatch.current()
     var spaceSettleUntil = Date.distantPast
+    // Смену стола контур замечает опросом номера, а в покое опрос редкий —
+    // будим его, как только система объявила переход.
+    let spaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
+        forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: nil) { _ in wakeLoops() }
+    defer { NSWorkspace.shared.notificationCenter.removeObserver(spaceObserver) }
     var spaceGraceUntil = Date.distantPast
     var spaceSuspended = false
     var screenWasUsable = true
@@ -2489,7 +2608,6 @@ func runDaemon(dryRun: Bool, singleShot: Bool) async {
         steadySeen = sampler.frames
     }
     var pauseBrightness = initialBrightness
-    var pauseCheckTick = 0
     var pauseReason = ""
 
     /// Гасит ход и под трассировкой пишет, кто именно его прервал. Прерванный
@@ -2598,13 +2716,40 @@ func runDaemon(dryRun: Bool, singleShot: Bool) async {
     }
 
     while true {
-        try? await Task.sleep(nanoseconds: UInt64(dtControl * 1_000_000_000))
+        // ── Темп ─────────────────────────────────────────────────────────────
+        // Частый темп нужен только пока яркость едет или рука на клавишах.
+        // Остальное время контур спит по `idleHz` и просыпается раньше по
+        // будильнику (клавиши, начало жеста, смена стола) или к известному
+        // сроку — концу заглушки, ожиданию свежего кадра.
+        let busy = moveFrom != nil || velocity != 0 || keysSeries || chordRestore != nil
+            || chordState.anyHeld || keysClock.secondsSince() < config.keySettle
+        if busy {
+            try? await Task.sleep(nanoseconds: UInt64(dtControl * 1_000_000_000))
+        } else {
+            // Сроки учитываем, только пока они впереди. Ожидание, которое
+            // контур не может закрыть (адаптация выключена, пауза, съём
+            // стоит), иначе схлопнуло бы сон до частого такта навсегда.
+            var nap = idlePeriod
+            func until(_ left: Double) { if left > 0 { nap = min(nap, left) } }
+            if gestureSuspended { until(config.gestureSettle - gestureClock.secondsSince()) }
+            if spaceSuspended { until(spaceSettleUntil.timeIntervalSinceNow) }
+            if steadyWait, steadyUntil > Date() {
+                // Ловим каждый кадр: устоявшейся считается светлота двух кадров подряд.
+                until(min(1.0 / max(0.5, config.captureHz), steadyUntil.timeIntervalSinceNow))
+            }
+            until(wakeSettleUntil.timeIntervalSinceNow)
+            await panelWaker.sleep(max(dtControl, nap))
+        }
 
         // Реальный шаг времени, а не предполагаемый. Раньше пружина считала,
         // что прошло ровно 1/controlHz, и при любом подтормаживании цикла шла
         // во столько же раз медленнее заявленного.
         let tickNow = Date()
-        let dt = min(max(tickNow.timeIntervalSince(lastTick), dtControl * 0.25), maxTick)
+        let elapsed = tickNow.timeIntervalSince(lastTick)
+        let dt = min(max(elapsed, dtControl * 0.25), maxTick)
+        // Сглаживанию светлоты — честный интервал: в покое такт длинный, и
+        // потолок maxTick замедлил бы реакцию на контент в разы.
+        let lumaDt = min(max(elapsed, 0), 1.0)
         lastTick = tickNow
 
         guard screenIsUsable(display) else {
@@ -2666,7 +2811,10 @@ func runDaemon(dryRun: Bool, singleShot: Bool) async {
         // Это единственный сигнал, приходящий ДО анимации перехода: номер
         // пространства меняется уже в конце, когда полосы нарисованы.
         if config.gestureSettle > 0 {
-            if boostTick % 15 == 0 { gestureTap.ensureRunning() }
+            if Date().timeIntervalSince(lastGestureTapCheck) >= 0.12 {
+                lastGestureTapCheck = Date()
+                gestureTap.ensureRunning()
+            }
             let quiet = gestureClock.secondsSince()
             if quiet < config.gestureSettle {
                 if !gestureSuspended {
@@ -2806,7 +2954,8 @@ func runDaemon(dryRun: Bool, singleShot: Bool) async {
             // Потолком считаем подсветку на максимуме: именно там системные
             // клавиши перестают что-либо делать и начинается наша зона.
             tapState.update(atCeiling: actual >= 0.999, boostActive: boost.isActive)
-            if boostTick % 15 == 0 {
+            if Date().timeIntervalSince(lastTapCheck) >= 0.12 {
+                lastTapCheck = Date()
                 let ok = keyTap.ensureRunning()
                 TapStatusChannel.write(ok)
             }
@@ -2918,7 +3067,10 @@ func runDaemon(dryRun: Bool, singleShot: Bool) async {
             }
             state.lastWritten = 1.0
             boost.set(desiredBoost, maxLevel: config.maxBoost)
-            if boostTick % 30 == 0 { boost.reapplyIfDrifted() }
+            if Date().timeIntervalSince(lastGammaCheck) >= 0.25 {
+                lastGammaCheck = Date()
+                boost.reapplyIfDrifted()
+            }
             continue
         }
 
@@ -2987,9 +3139,8 @@ func runDaemon(dryRun: Bool, singleShot: Bool) async {
         // ── Пауза на время игры ──────────────────────────────────────────────
         // Опрашиваем не каждый такт: для входа в игру и выхода из неё хватает
         // с запасом, а лишние обращения к NSWorkspace ни к чему.
-        pauseCheckTick += 1
-        if pauseCheckTick >= 5 {
-            pauseCheckTick = 0
+        if Date().timeIntervalSince(lastPauseCheck) >= 0.2 {
+            lastPauseCheck = Date()
             var reason = ""
             if config.pauseOnGameMode && gameMode.active {
                 reason = "Game Mode"
@@ -3144,7 +3295,7 @@ func runDaemon(dryRun: Bool, singleShot: Bool) async {
                 wakeSettleUntil = .distantPast
                 lastTick = Date()
             } else {
-                smoothedLuma += (raw - smoothedLuma) * (1 - exp(-dt / max(0.01, config.tauLuma)))
+                smoothedLuma += (raw - smoothedLuma) * (1 - exp(-lumaDt / max(0.01, config.tauLuma)))
             }
         }
 
@@ -3236,18 +3387,23 @@ func runDaemon(dryRun: Bool, singleShot: Bool) async {
 
         // Из покоя трогаемся только на заметном расхождении, иначе рябь контента
         // вызывала бы мелкую дрожь. Уже идущий ход этот порог не тормозит.
+        var stepDt = dt
         if moveFrom == nil {
             guard abs(target - current) > config.startThreshold else { continue }
             moveFrom = current
             moveStarted = Date()
             moveWrites = 0
+            // Ход трогается из покоя, где такт длинный. Шаг пружины длиной в
+            // такт покоя — это скачок на заметную долю пути в первом же кадре,
+            // поэтому первый шаг — как у частого темпа.
+            stepDt = min(dt, dtControl)
         }
 
         // Критически демпфированная пружина в устойчивой дискретной форме.
         // Перелёта не даёт по построению, а цель можно менять на каждом такте —
         // поэтому смена контента посреди хода подхватывается без разрыва.
         (current, velocity) = springStep(current: current, velocity: velocity, target: target,
-                                         omega: omega, dt: dt)
+                                         omega: omega, dt: stepDt)
 
         // Упор в потолок или пол гасит скорость, иначе пружина «заводится»
         // на рельсе и потом выстреливает обратно.
@@ -3258,7 +3414,7 @@ func runDaemon(dryRun: Bool, singleShot: Bool) async {
         }
 
         let settled = abs(target - current) < config.stopThreshold
-                   && abs(velocity) * dt < config.stopThreshold
+                   && abs(velocity) * stepDt < config.stopThreshold
         if settled {
             current = target
             velocity = 0

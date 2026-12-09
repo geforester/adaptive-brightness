@@ -36,22 +36,40 @@ struct Sim {
     var now = 1000.0
     var writes: [Double] = []
     var events: [ExternalModel.Event] = []
+    /// Когда пришёл первый `.moved` после `clear()`.
+    var arrivedAt: Double?
 
     init(_ m: ExternalModel) { self.m = m }
+
+    mutating func record(_ out: ExternalModel.Output) {
+        if let w = out.write { writes.append(w) }
+        if arrivedAt == nil, out.events.contains(where: { if case .moved = $0 { return true }; return false }) {
+            arrivedAt = now
+        }
+        events += out.events
+    }
 
     mutating func run(_ seconds: Double, luma: Double?, frozen: Bool = false) {
         let dt = 1.0 / 60
         for _ in 0..<Int((seconds / dt).rounded()) {
             now += dt
-            let out = m.tick(now: now, dt: dt, luma: luma, frozen: frozen)
-            if let w = out.write { writes.append(w) }
-            events += out.events
+            record(m.tick(now: now, dt: dt, luma: luma, frozen: frozen))
+        }
+    }
+
+    /// Как в демоне: частый темп, пока модель занята, в покое — `idle`.
+    mutating func runAdaptive(_ seconds: Double, luma: Double?, idle: Double = 0.25) {
+        let end = now + seconds
+        while now < end - 1e-9 {
+            let dt = m.busy ? 1.0 / 60 : idle
+            now += dt
+            record(m.tick(now: now, dt: dt, luma: luma, frozen: false))
         }
     }
 
     mutating func keys(_ n: Int) -> Double { m.keys(n, now: now) }
 
-    mutating func clear() { writes = []; events = [] }
+    mutating func clear() { writes = []; events = []; arrivedAt = nil }
 
     var manuals: [Double] { events.compactMap { if case .manual(let v) = $0 { return v }; return nil } }
     var calibrations: [(Calibration.Zone, Double, Double)] {
@@ -276,6 +294,55 @@ test("состояние: пауза из файла переживает пер
     s.run(4, luma: darkLuma)
     check(s.resumed && near(s.m.written, 0.7), "после смены контента ведёт")
 }
+
+test("покой: в покое модель не занята, на ходу — занята") {
+    var s = Sim(model(written: 0.7))
+    s.run(3, luma: darkLuma)
+    check(!s.m.busy, "стоит на тёмной точке — частый темп не нужен")
+    s.run(0.2, luma: lightLuma)
+    check(s.m.busy, "контент сменился, едем — нужен частый темп")
+    s.run(4, luma: lightLuma)
+    check(!s.m.busy && near(s.m.written, 0.4), "приехали к 40% и снова в покое: \(s.m.written)")
+    _ = s.keys(+1)
+    check(s.m.busy, "серия клавиш — частый темп")
+}
+
+test("покой: ход из длинного такта трогается без скачка") {
+    var s = Sim(model(written: 0.7))
+    s.run(3, luma: darkLuma)
+    s.clear()
+    // Один такт покоя длиной 0.25с: светлота уже сменилась и сгладилась.
+    for _ in 0..<12 {
+        s.now += 0.25
+        s.record(s.m.tick(now: s.now, dt: 0.25, luma: lightLuma, frozen: false))
+        if s.m.busy { break }
+    }
+    check(s.m.busy, "ход начался")
+    let first = s.writes.first ?? 0.7
+    check(abs(0.7 - first) < 0.01, "первый шаг меньше 1% яркости, а не доля пути: \(pct2(0.7 - first))")
+}
+
+test("покой: два темпа приходят туда же и почти тогда же, что и 60 Гц") {
+    var fast = Sim(model(written: 0.7))
+    fast.run(3, luma: darkLuma)
+    fast.clear()
+    let fastFrom = fast.now
+    fast.run(5, luma: lightLuma)
+    var mixed = Sim(model(written: 0.7))
+    mixed.runAdaptive(3, luma: darkLuma)
+    mixed.clear()
+    let mixedFrom = mixed.now
+    mixed.runAdaptive(5, luma: lightLuma)
+    check(near(fast.m.written, mixed.m.written, 1e-6), "конец тот же: \(fast.m.written) vs \(mixed.m.written)")
+    // От смены контента до прихода: в покое старт запаздывает не больше чем на такт.
+    let tf = (fast.arrivedAt ?? .nan) - fastFrom, tm = (mixed.arrivedAt ?? .nan) - mixedFrom
+    check(tm >= tf - 0.02 && tm <= tf + 0.26, String(format: "приход: 60 Гц %.2fс, два темпа %.2fс", tf, tm))
+    // Шаги хода — мелкие, как на частом темпе.
+    let steps = zip(mixed.writes, mixed.writes.dropFirst()).map { abs($0 - $1) }
+    check((steps.max() ?? 0) < 0.012, "крупнейший шаг \(pct2(steps.max() ?? 0))")
+}
+
+func pct2(_ v: Double) -> String { String(format: "%.2f%%", v * 100) }
 
 print(failures == 0 ? "\nвсе \(checks) проверок прошли" : "\nпровалено \(failures) из \(checks)")
 exit(failures == 0 ? 0 : 1)

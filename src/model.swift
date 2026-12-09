@@ -91,6 +91,10 @@ struct ExternalParams {
     var keyStep = 1.0 / 16.0
     var lumaSettleEps = 0.02
     var lumaSettleMax = 1.5
+    /// Шаг пружины на частом темпе. Первый шаг хода, тронувшегося из покоя,
+    /// берётся не длиннее него, остальные — не длиннее `maxStep`.
+    var stepDt = 1.0 / 60
+    var maxStep = 0.1
 }
 
 /// Адаптация одного внешнего монитора.
@@ -141,6 +145,10 @@ struct ExternalModel {
     func normalized(_ luma: Double) -> Double {
         normalizedLuma(luma, darkPoint: p.darkPoint, lightPoint: p.lightPoint)
     }
+
+    /// Нужен частый темп: яркость едет или открыта серия клавиш. В остальное
+    /// время контур может тикать редко — `dt` любой длины модель переварит.
+    var busy: Bool { moveFrom != nil || velocity != 0 || keySeries }
 
     func target(_ luma: Double) -> Double {
         interpolatedBrightness(n: normalized(luma), dark: dark, light: light,
@@ -258,14 +266,18 @@ struct ExternalModel {
         }
 
         let goal = target(smoothed)
+        // Длинный такт покоя пружине отдавать нельзя: первый же шаг стал бы
+        // скачком на заметную долю пути.
+        var stepDt = min(dt, p.maxStep)
         if moveFrom == nil {
             guard abs(goal - current) > p.startThreshold else { return out }
             moveFrom = current
             moveStarted = now
+            stepDt = min(dt, p.stepDt)
         }
 
         let step = springStep(current: current, velocity: velocity, target: goal,
-                              omega: 6.0 / max(0.05, p.travelTime), dt: dt)
+                              omega: 6.0 / max(0.05, p.travelTime), dt: stepDt)
         current = step.current
         velocity = step.velocity
         let clamped = max(p.minBrightness, min(p.maxBrightness, current))
@@ -273,7 +285,7 @@ struct ExternalModel {
             current = clamped
             velocity = 0
         }
-        let settled = abs(goal - current) < p.stopThreshold && abs(velocity) * dt < p.stopThreshold
+        let settled = abs(goal - current) < p.stopThreshold && abs(velocity) * stepDt < p.stopThreshold
         if settled {
             current = goal
             velocity = 0
